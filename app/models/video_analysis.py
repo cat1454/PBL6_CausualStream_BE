@@ -91,6 +91,8 @@ class AnalysisWindowModel(Base):
     start_ms: Mapped[int] = mapped_column(Integer)
     end_ms: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16))
+    summary_text: Mapped[str | None] = mapped_column(Text)
+    summary_people: Mapped[list[dict] | None] = mapped_column(JSON)
 
 
 class ActionEventModel(Base):

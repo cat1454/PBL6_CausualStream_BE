@@ -32,7 +32,12 @@ from app.schemas.streaming import (
 )
 from app.services.ai_client import AIServiceClient
 from app.services.ai_stream import AIStreamClient
-from app.services.analysis_windows import close_windows, store_action, store_provisional_caption
+from app.services.analysis_windows import (
+    close_windows,
+    store_action,
+    store_provisional_caption,
+    store_scene_summary,
+)
 from app.services.edge_actions import edge_image_allowed
 from app.services.video_media import (
     MAX_DURATION_MS,
@@ -163,6 +168,7 @@ def save_results(job_id: str, session_id: str, frame_index: int, at: int, events
                 raise ValueError("AI event does not match this session and model.")
             if isinstance(event, AnalysisEventMessage):
                 store_provisional_caption(db, session_id, event)
+                store_scene_summary(db, session_id, event)
             store_action(db, session_id, event)
         close_windows(db, session_id, at, final=final)
         db.get(VideoJobModel, job_id).progress_ms = at

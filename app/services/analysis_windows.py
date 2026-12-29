@@ -27,6 +27,29 @@ def store_provisional_caption(db: Session, session_id: str, event: AnalysisEvent
     db.flush()
 
 
+def store_scene_summary(db: Session, session_id: str, event: AnalysisEventMessage) -> None:
+    """Attach a Live v2 scene summary to its 15-second analysis window."""
+    if (
+        event.model_id != "causal_edge_live"
+        or event.event_type != "scene_caption"
+        or event.payload.get("source") != "scene_summary_v2"
+        or not event.caption
+    ):
+        return
+    close_windows(db, session_id, event.end_ms, final=True)
+    db.flush()
+    window = db.scalar(select(AnalysisWindowModel).where(
+        AnalysisWindowModel.session_id == session_id,
+        AnalysisWindowModel.window_index == event.start_ms // WINDOW_MS,
+    ))
+    if window is None or window.start_ms != event.start_ms:
+        raise ValueError("Scene summary does not match an analysis window")
+    window.summary_text = event.caption.strip()
+    people = event.payload.get("people")
+    window.summary_people = people if isinstance(people, list) else []
+    db.add(window)
+
+
 def store_action(
     db: Session, session_id: str, event: CaptionMessage | AnalysisEventMessage
 ) -> None:

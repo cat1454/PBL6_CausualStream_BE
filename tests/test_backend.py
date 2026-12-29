@@ -22,7 +22,7 @@ from app.database.session import Base, get_db
 from app.main import app
 from app.models.caption import CaptionEventModel
 from app.models.user import UserModel
-from app.models.video_analysis import EvidenceImageModel, ProvisionalCaptionModel, VideoJobModel
+from app.models.video_analysis import AnalysisWindowModel, EvidenceImageModel, ProvisionalCaptionModel, VideoJobModel
 from app.repositories.sessions import SessionRepository
 from app.schemas.contracts import (
     ModelCatalogResponse,
@@ -406,6 +406,56 @@ def test_edge_video_shows_provisional_caption_then_confirmed_action(test_db, mon
         assert response["provisional"] == []
         assert len(response["actions"]) == 1
         assert db.query(ProvisionalCaptionModel).filter_by(session_id=session_id).count() == 0
+
+
+def test_edge_v2_scene_summary_persists_in_completed_window(test_db, monkeypatch):
+    import app.services.video_worker as worker
+
+    monkeypatch.setattr(worker, "SessionLocal", test_db)
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.VIDEO, mode=SessionMode.LIVE,
+                                 model_id="causal_edge_live"), "causal_edge_live",
+        )
+        session_id = session.id
+        db.add(VideoJobModel(id="summary-job", session_id=session_id, status="PROCESSING",
+                             total_bytes=100, uploaded_bytes=100, progress_ms=0))
+        db.commit()
+
+    summary = AnalysisEventMessage(
+        stream_id=session_id, frame_index=60, timestamp_ms=15000,
+        event_id="edge-summary-1", event_type="scene_caption",
+        model_id="causal_edge_live", start_ms=0, end_ms=15000,
+        caption="One person sat at a table.",
+        payload={"source": "scene_summary_v2", "people": [
+            {"track_id": 7, "actions": [{"action": "sit_down", "t_sec": 3.0}]},
+        ]},
+    )
+    save_results("summary-job", session_id, 60, 15000, [summary])
+    set_state("summary-job", "COMPLETED")
+    with test_db() as db:
+        response = get_windows(session_id, db, None)
+        assert len(response["items"]) == 1
+        assert response["items"][0]["summary_text"] == "One person sat at a table."
+        assert response["items"][0]["summary_people"][0]["actions"][0]["t_sec"] == 3.0
+        assert response["actions"] == {}
+
+
+def test_edge_v2_live_summary_persists_before_window_close(test_db):
+    with test_db() as db:
+        session = SessionRepository(db).create(
+            SessionCreateRequest(source=SessionSource.CAMERA, mode=SessionMode.LIVE,
+                                 model_id="causal_edge_live"), "causal_edge_live",
+        )
+        persist_analysis_event(db, session, AnalysisEventMessage(
+            stream_id=session.id, frame_index=60, timestamp_ms=15000,
+            event_id="live-summary-1", event_type="scene_caption",
+            model_id="causal_edge_live", start_ms=0, end_ms=15000,
+            caption="One person sat at a table.",
+            payload={"source": "scene_summary_v2", "people": []},
+        ))
+        window = db.query(AnalysisWindowModel).filter_by(session_id=session.id).one()
+        assert window.summary_text == "One person sat at a table."
 
 
 @pytest.mark.asyncio
@@ -915,6 +965,9 @@ def test_migration_preserves_existing_sessions(tmp_path, monkeypatch):
         assert {"event_type", "event_payload"}.issubset(event_columns)
         assert {"model_id", "frame_interval_ms", "owner_id", "finalization_pending"}.issubset(
             {column["name"] for column in inspect(engine).get_columns("sessions")}
+        )
+        assert {"summary_text", "summary_people"}.issubset(
+            {column["name"] for column in inspect(engine).get_columns("analysis_windows")}
         )
         with engine.connect() as connection:
             old = connection.execute(

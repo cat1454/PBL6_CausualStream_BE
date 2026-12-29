@@ -259,6 +259,8 @@ def get_windows(
                 "start_ms": window.start_ms,
                 "end_ms": window.end_ms,
                 "status": window.status,
+                "summary_text": window.summary_text,
+                "summary_people": window.summary_people,
                 "action_ids": ids,
             }
         )
