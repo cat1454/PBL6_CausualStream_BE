@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.database.session import get_db
-from app.models.user import AuthSessionModel, UserModel
+from app.models.user import AuthActionTokenModel, AuthSessionModel, UserModel
 from app.services.auth import current_user
 from app.services.local_auth import (
     ABSOLUTE_LIFETIME,
@@ -28,6 +28,7 @@ from app.services.local_auth import (
     resolve_auth_session,
     send_action_mail,
     throttle,
+    token_hash,
     utcnow,
     validate_password,
     verify_password,
@@ -51,6 +52,19 @@ class ActionRequest(BaseModel):
 
 class ResetConfirmRequest(ActionRequest):
     password: str = Field(min_length=1, max_length=1024)
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=1024)
+    new_password: str = Field(min_length=1, max_length=1024)
+
+
+async def password_change_payload(request: Request) -> PasswordChangeRequest:
+    try:
+        return PasswordChangeRequest.model_validate(await request.json())
+    except ValueError as exc:
+        # Validation responses must not echo the submitted passwords.
+        raise AppError("INVALID_PASSWORD_CHANGE", "Enter both passwords in the required format.", 422) from exc
 
 
 def local_only(settings: Settings) -> None:
@@ -139,6 +153,51 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db), 
     db.commit()
     response.delete_cookie(COOKIE_NAME, path="/", secure=True, httponly=True, samesite="lax")
     return {"message": "Signed out."}
+
+
+@router.post("/password-change")
+def change_password(
+    request: Request,
+    user_id: str | None = Depends(current_user),
+    payload: PasswordChangeRequest = Depends(password_change_payload),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, str]:
+    local_only(settings)
+    throttle(f"password-change:user:{user_id}", 5, 900)
+    user = db.get(UserModel, user_id)
+    if user is None or user.password_hash is None:
+        raise AppError("INVALID_SESSION", "Sign in again to continue.", 401)
+    previous_hash = user.password_hash
+    if not verify_password(payload.current_password, previous_hash):
+        raise AppError("INCORRECT_CURRENT_PASSWORD", "The current password is incorrect.", 400)
+    if payload.current_password == payload.new_password:
+        raise AppError("PASSWORD_UNCHANGED", "Choose a different password.", 422)
+    new_hash = hash_password(payload.new_password)
+    now = utcnow()
+
+    # Follow the reset flow's lock order: reset tokens, then the user row.
+    db.execute(update(AuthActionTokenModel).where(
+        AuthActionTokenModel.user_id == user.id,
+        AuthActionTokenModel.purpose == "reset",
+        AuthActionTokenModel.consumed_at.is_(None),
+    ).values(consumed_at=now))
+    changed_user = db.scalar(update(UserModel).where(
+        UserModel.id == user.id,
+        UserModel.password_hash == previous_hash,
+        UserModel.status == "active",
+    ).values(password_hash=new_hash, updated_at=now).returning(UserModel.id))
+    if changed_user is None:
+        raise AppError("PASSWORD_CHANGE_CONFLICT", "The account changed. Refresh the page and try again.", 409)
+
+    current_token_hash = token_hash(request.cookies[COOKIE_NAME])
+    db.execute(update(AuthSessionModel).where(
+        AuthSessionModel.user_id == user.id,
+        AuthSessionModel.token_hash != current_token_hash,
+        AuthSessionModel.revoked_at.is_(None),
+    ).values(revoked_at=now))
+    db.commit()
+    return {"message": "Password updated."}
 
 
 @router.post("/password-reset/request", status_code=202)

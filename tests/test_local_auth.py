@@ -129,3 +129,39 @@ def test_local_auth_rejects_expired_session(local_client):
         session.idle_expires_at = utcnow() - timedelta(seconds=1)
         db.commit()
     assert client.get("/api/v1/auth/me").status_code == 401
+
+
+def test_password_change_requires_current_password_and_keeps_only_current_session(local_client):
+    client, sent, _db_factory = local_client
+    email = "change@example.com"
+    register_verified(client, sent, email)
+    path = "/api/v1/auth/password-change"
+    payload = {"current_password": "a long test password", "new_password": "another long password"}
+    assert client.post(path, json=payload).status_code == 401
+
+    with TestClient(app, base_url=str(client.base_url), headers={"Origin": ORIGIN}) as other_browser:
+        login(other_browser, email)
+        csrf = login(client, email)
+        headers = {"X-CSRF-Token": csrf}
+        assert client.post(path, json=payload).status_code == 403
+        assert client.post(path, headers=headers, json={**payload, "current_password": "wrong"}).status_code == 400
+        malformed = client.post(path, headers=headers, json={"current_password": payload["current_password"]})
+        assert malformed.status_code == 422
+        assert payload["current_password"] not in malformed.text
+        assert client.post(path, headers=headers, json={**payload, "new_password": "short"}).status_code == 422
+        assert client.post("/api/v1/auth/password-reset/request", json={"email": email}).status_code == 202
+        reset_token = sent[-1][2]
+
+        changed = client.post(path, headers=headers, json=payload)
+        assert changed.status_code == 200, changed.text
+        assert client.get("/api/v1/auth/me").status_code == 200
+        assert other_browser.get("/api/v1/auth/me").status_code == 401
+        assert client.post("/api/v1/auth/password-reset/confirm", json={
+            "token": reset_token, "password": "a third long password",
+        }).status_code == 400
+        assert other_browser.post("/api/v1/auth/login", json={
+            "email": email, "password": payload["current_password"],
+        }).status_code == 401
+        assert other_browser.post("/api/v1/auth/login", json={
+            "email": email, "password": payload["new_password"],
+        }).status_code == 200
