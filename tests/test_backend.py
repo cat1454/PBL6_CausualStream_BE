@@ -1076,3 +1076,66 @@ def test_websocket_gateway_forwards_person_before_caption(test_db):
             assert db.get(CaptionEventModel, "gateway-event-1") is not None
     finally:
         app.dependency_overrides.pop(get_ai_stream_client, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_source", [False, True])
+async def test_long_action_keeps_only_observed_windows(test_db, monkeypatch, tmp_path, live_source):
+    import app.services.live_evidence as live
+    import app.services.video_worker as worker
+    from app.services.analysis_windows import close_windows
+
+    settings = Settings(VIDEO_STORAGE_DIR=str(tmp_path), _env_file=None)
+    with test_db() as db:
+        session = SessionRepository(db).create(SessionCreateRequest(
+            source=SessionSource.CAMERA if live_source else SessionSource.VIDEO,
+            mode=SessionMode.LIVE, model_id="causal_edge_live",
+        ), "causal_edge_live")
+        sid = session.id
+        store_action(db, sid, AnalysisEventMessage(
+            stream_id=sid, frame_index=120, timestamp_ms=120000, event_id="long-event",
+            model_id="causal_edge_live", event_type="action_event", start_ms=0, end_ms=120000,
+            caption="Person #7 stands up.", payload={
+                "track_id": "E7", "action": "person_stands_up",
+                "recognition_ms": [7000, 15000, 47000, 116000],
+            },
+        ))
+        close_windows(db, sid, 120000, final=True)
+        db.commit()
+
+    async def write(_settings, _key, _frame, box):
+        assert box == (0.1, 0.2, 0.8, 0.9)
+        return 4
+
+    samples = [(t, (0.1, 0.2, 0.8, 0.9)) for t in (7000, 15000, 38000, 47000, 116000, 120000)]
+    if live_source:
+        monkeypatch.setattr(live, "write_webp", write)
+        for t, box in samples:
+            person = DetectedPerson(track_id="E7", generation=0, bbox=box, bbox_timestamp_ms=t)
+            await live.remember_frame(sid, t, "aGVsbG8=", [person], edge_settings=settings)
+        live._candidates.clear()
+        with test_db() as db:
+            await live.save_live_image(db, settings, sid, "long-event")
+            await live.save_live_image(db, settings, sid, "long-event")
+    else:
+        @asynccontextmanager
+        async def reader(*args, **kwargs):
+            yield None
+
+        async def frames(_reader):
+            for _ in range(121):
+                yield b"jpeg"
+
+        monkeypatch.setattr(worker, "SessionLocal", test_db)
+        monkeypatch.setattr(worker, "write_webp", write)
+        monkeypatch.setattr(worker, "sampled_frames", reader)
+        monkeypatch.setattr(worker, "jpeg_frames", frames)
+        await write_evidence(settings, Path("unused"), sid, 1000, 120, {("E7", None): samples})
+
+    with test_db() as db:
+        result = get_windows(sid, db, None)
+        assert len(result["items"]) == 8
+        assert len(result["actions"]) == 1
+        action = next(iter(result["actions"].values()))
+        assert all(item["action_ids"] == [action["id"]] for item in result["items"])
+        assert [image["timestamp_ms"] for image in action["images"]] == [7000, 15000, 47000, 116000]

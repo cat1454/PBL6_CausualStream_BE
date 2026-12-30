@@ -65,10 +65,14 @@ def store_action(
     )
     if existing:
         return
+    ticks = None
     if isinstance(event, CaptionMessage):
         track_id, generation = event.subject_track_id, event.subject_generation
         action_label, action_conf = None, None
     else:
+        raw_ticks = event.payload.get("recognition_ms")
+        if isinstance(raw_ticks, list):
+            ticks = sorted({t for t in raw_ticks if type(t) is int and event.start_ms <= t <= event.end_ms})
         track_id = event.payload.get("track_id")
         generation = event.payload.get("generation")
         label = event.payload.get("action")
@@ -87,6 +91,7 @@ def store_action(
             track_generation=generation if isinstance(generation, int) else None,
             action_label=action_label,
             action_conf=action_conf,
+            recognition_ms=ticks,
         )
     )
     db.flush()
@@ -140,3 +145,13 @@ def close_windows(db: Session, session_id: str, progress_ms: int, *, final: bool
                 status="HAS_ACTIONS" if has_action else "NO_MATCH",
             )
         )
+
+
+def evidence_windows(action: ActionEventModel):
+    """Yield stable slots and half-open bounds, including instantaneous events."""
+    first = action.start_ms // WINDOW_MS
+    end = max(action.end_ms, action.start_ms + 1)
+    for index in range(first, (end - 1) // WINDOW_MS + 1):
+        start_ms = max(action.start_ms, index * WINDOW_MS)
+        end_ms = min(end, (index + 1) * WINDOW_MS)
+        yield index - first + 1, start_ms, end_ms

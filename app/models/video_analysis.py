@@ -116,6 +116,7 @@ class ActionEventModel(Base):
     track_generation: Mapped[int | None] = mapped_column(Integer)
     action_label: Mapped[str | None] = mapped_column(String(128))
     action_conf: Mapped[float | None] = mapped_column(Float)
+    recognition_ms: Mapped[list[int] | None] = mapped_column(JSON)
 
 
 class EvidenceImageModel(Base):
@@ -123,7 +124,7 @@ class EvidenceImageModel(Base):
     __table_args__ = (
         UniqueConstraint("action_event_id", "slot", name="uq_evidence_images_action_slot"),
         UniqueConstraint("object_key", name="uq_evidence_images_object_key"),
-        CheckConstraint("slot BETWEEN 1 AND 3", name="ck_evidence_images_slot"),
+        CheckConstraint("slot >= 1", name="ck_evidence_images_slot"),
         CheckConstraint("frame_timestamp_ms >= 0", name="ck_evidence_images_timestamp"),
         CheckConstraint("size_bytes > 0", name="ck_evidence_images_size"),
     )

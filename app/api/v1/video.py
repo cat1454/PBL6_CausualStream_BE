@@ -23,7 +23,7 @@ from app.models.video_analysis import (
 )
 from app.schemas.contracts import SessionMode, SessionSource, SessionStatus
 from app.services.ai_client import AIServiceClient
-from app.services.analysis_windows import window_actions
+from app.services.analysis_windows import WINDOW_MS
 from app.services.auth import current_user
 from app.services.edge_actions import EDGE_ACTIONS
 from app.services.video_media import CHUNK_BYTES, MAX_BYTES, read_evidence, video_path
@@ -224,35 +224,45 @@ def get_windows(
         )
         .order_by(AnalysisWindowModel.window_index)
     ).all()
-    # At most 120 windows for a video. Cache shared actions and their images within this response.
+    # Batch reads by session so a long action costs no extra queries per window.
     actions = {}
     items = []
+    ids_by_window = {window.window_index: [] for window in windows}
+    if windows:
+        rows = db.scalars(
+            select(ActionEventModel)
+            .where(ActionEventModel.session_id == session.id,
+                   ActionEventModel.start_ms < windows[-1].end_ms)
+            .order_by(ActionEventModel.start_ms, ActionEventModel.id)
+        )
+        for action in rows:
+            first = action.start_ms // WINDOW_MS
+            last = min(windows[-1].window_index, max(action.start_ms, action.end_ms - 1) // WINDOW_MS)
+            for index in range(first, last + 1):
+                if index in ids_by_window:
+                    ids_by_window[index].append(action.id)
+            actions[action.id] = {
+                "id": action.id,
+                "caption": action.caption,
+                "start_ms": action.start_ms,
+                "end_ms": action.end_ms,
+                "track_id": action.track_id,
+                "action_label": action.action_label,
+                "action_conf": action.action_conf,
+                "images": [],
+            }
+        images = db.scalars(
+            select(EvidenceImageModel).join(ActionEventModel)
+            .where(ActionEventModel.session_id == session.id)
+            .order_by(EvidenceImageModel.frame_timestamp_ms)
+        )
+        for image in images:
+            if image.action_event_id in actions:
+                actions[image.action_event_id]["images"].append({
+                    "id": image.id, "timestamp_ms": image.frame_timestamp_ms,
+                })
     for window in windows:
-        ids = []
-        if window.status == "HAS_ACTIONS":
-            for action in db.scalars(window_actions(session.id, window.start_ms, window.end_ms)):
-                ids.append(action.id)
-                if action.id not in actions:
-                    images = db.scalars(
-                        select(EvidenceImageModel)
-                        .where(
-                            EvidenceImageModel.action_event_id == action.id,
-                        )
-                        .order_by(EvidenceImageModel.slot)
-                    )
-                    actions[action.id] = {
-                        "id": action.id,
-                        "caption": action.caption,
-                        "start_ms": action.start_ms,
-                        "end_ms": action.end_ms,
-                        "track_id": action.track_id,
-                        "action_label": action.action_label,
-                        "action_conf": action.action_conf,
-                        "images": [
-                            {"id": image.id, "timestamp_ms": image.frame_timestamp_ms}
-                            for image in images
-                        ],
-                    }
+        ids = ids_by_window[window.window_index]
         items.append(
             {
                 "id": window.id,

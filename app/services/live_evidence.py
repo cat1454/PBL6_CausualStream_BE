@@ -19,6 +19,7 @@ from app.core.config import Settings
 from app.models.session import SessionModel
 from app.models.video_analysis import ActionEventModel, EvidenceImageModel
 from app.schemas.streaming import DetectedPerson
+from app.services.analysis_windows import evidence_windows
 from app.services.edge_actions import edge_image_allowed
 from app.services.video_media import write_webp
 
@@ -88,107 +89,96 @@ def clear_live_frames(settings: Settings, session_id: str) -> None:
     shutil.rmtree(_live_frame_dir(settings, session_id), ignore_errors=True)
 
 
-def _disk_candidate(settings: Settings, session_id: str, action: ActionEventModel):
-    folder = _live_frame_dir(settings, session_id)
-    if not folder.is_dir() or not action.track_id:
+def _candidate_rank(timestamp: int, middle: int, ticks: list[int] | None):
+    if ticks is None:
+        return (0, abs(timestamp - middle))
+    distance = min((abs(timestamp - tick) for tick in ticks), default=501)
+    if distance > 500:
         return None
-    midpoint = (action.start_ms + action.end_ms) // 2
-    first, last = action.start_ms // 1000, action.end_ms // 1000
-    buckets = sorted(
-        (int(path.stem) for path in folder.glob("*.json")
-         if path.stem.isdecimal() and first <= int(path.stem) <= last),
-        key=lambda bucket: abs(bucket * 1000 - midpoint),
-    )
-    for bucket in buckets:
-        jpeg = folder / f"{bucket:010d}.jpg"
-        try:
-            metadata = json.loads(jpeg.with_suffix(".json").read_text())
-            timestamp = metadata["timestamp_ms"]
-            if not action.start_ms <= timestamp <= action.end_ms:
-                continue
-            for person in metadata["people"]:
-                if (person["track_id"] == action.track_id
-                    and action.track_generation in (None, person["generation"])
-                    and person["bbox_timestamp_ms"] == timestamp):
-                    return timestamp, jpeg.read_bytes(), tuple(person["bbox"])
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return None
+    return (distance, abs(timestamp - middle))
 
 
-async def save_live_image(db: Session, settings: Settings, session_id: str, event_id: str) -> None:
-    action = db.scalar(
-        select(ActionEventModel).where(
-            ActionEventModel.session_id == session_id,
-            ActionEventModel.event_key == event_id,
-        )
-    )
-    if not action or db.scalar(
-        select(EvidenceImageModel.id).where(
-            EvidenceImageModel.action_event_id == action.id,
-            EvidenceImageModel.slot == 1,
-        )
-    ):
-        return
-    session = db.get(SessionModel, session_id)
-    if session and session.model_id == "causal_edge_live" and (
-        not edge_image_allowed(action.action_label, session.target_actions) or not action.track_id
-    ):
-        return
-    midpoint = (action.start_ms + action.end_ms) // 2
+def _best_frame(settings, session_id, action, start, end, use_disk):
+    middle = (start + end) // 2
+    ticks = None if action.recognition_ms is None else [
+        tick for tick in action.recognition_ms if start <= tick < end
+    ]
+    best = None
+    rank = None
     cutoff = monotonic() - MAX_AGE_SECONDS
-    matches = []
-    for frame in _candidates:
-        if (
-            frame.session_id != session_id
-            or frame.received_at < cutoff
-            or not (action.start_ms <= frame.timestamp_ms <= action.end_ms)
-        ):
+    for frame in list(_candidates):
+        if frame.session_id != session_id or frame.received_at < cutoff or not start <= frame.timestamp_ms < end:
+            continue
+        score = _candidate_rank(frame.timestamp_ms, middle, ticks)
+        if score is None or (rank is not None and score >= rank):
             continue
         box = None
         if action.track_id:
-            box = next(
-                (
-                    person.bbox
-                    for person in frame.people
-                    if person.track_id == action.track_id
-                    and person.bbox_timestamp_ms == frame.timestamp_ms
-                    and action.track_generation in (None, person.generation)
-                ),
-                None,
-            )
+            box = next((person.bbox for person in frame.people
+                        if person.track_id == action.track_id
+                        and action.track_generation in (None, person.generation)
+                        and person.bbox_timestamp_ms == frame.timestamp_ms), None)
             if box is None:
                 continue
-        matches.append((frame, box))
-    if matches:
-        frame, box = min(matches, key=lambda candidate: abs(candidate[0].timestamp_ms - midpoint))
-        timestamp = frame.timestamp_ms
         try:
-            jpeg_bytes = base64.b64decode(frame.jpeg_b64, validate=True)
+            best = frame.timestamp_ms, base64.b64decode(frame.jpeg_b64, validate=True), box
+            rank = score
         except ValueError:
-            logger.warning("Invalid live evidence frame for event %s", event_id)
-            return
-    elif session and session.model_id == "causal_edge_live":
-        disk = _disk_candidate(settings, session_id, action)
-        if disk is None:
-            return
-        timestamp, jpeg_bytes, box = disk
-    else:
+            continue
+
+    if use_disk:
+        folder = _live_frame_dir(settings, session_id)
+        for bucket in range(start // 1000, (end - 1) // 1000 + 1):
+            jpeg = folder / f"{bucket:010d}.jpg"
+            try:
+                metadata = json.loads(jpeg.with_suffix(".json").read_text())
+                timestamp = metadata["timestamp_ms"]
+                if not start <= timestamp < end:
+                    continue
+                score = _candidate_rank(timestamp, middle, ticks)
+                if score is None or (rank is not None and score >= rank):
+                    continue
+                for person in metadata["people"]:
+                    if (person["track_id"] == action.track_id
+                        and action.track_generation in (None, person["generation"])
+                        and person["bbox_timestamp_ms"] == timestamp):
+                        best = timestamp, jpeg.read_bytes(), tuple(person["bbox"])
+                        rank = score
+                        break
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return best
+
+
+async def save_live_image(db: Session, settings: Settings, session_id: str, event_id: str) -> None:
+    action = db.scalar(select(ActionEventModel).where(
+        ActionEventModel.session_id == session_id,
+        ActionEventModel.event_key == event_id,
+    ))
+    if action is None:
         return
-    key = f"{session_id}/{action.id}-1.webp"
-    try:
-        size = await write_webp(settings, key, jpeg_bytes, box)
-    except Exception:
-        logger.warning("Could not write live evidence for event %s", event_id, exc_info=True)
+    session = db.get(SessionModel, session_id)
+    is_edge = session is not None and session.model_id == "causal_edge_live"
+    if is_edge and (not edge_image_allowed(action.action_label, session.target_actions) or not action.track_id):
         return
-    db.merge(
-        EvidenceImageModel(
-            id=str(uuid5(NAMESPACE_URL, key)),
-            action_event_id=action.id,
-            slot=1,
-            object_key=key,
-            frame_timestamp_ms=timestamp,
-            size_bytes=size,
-        )
-    )
+    saved = set(db.scalars(select(EvidenceImageModel.slot).where(
+        EvidenceImageModel.action_event_id == action.id,
+    )))
+    for slot, start, end in evidence_windows(action):
+        if slot in saved:
+            continue
+        candidate = await asyncio.to_thread(_best_frame, settings, session_id, action, start, end, is_edge)
+        if candidate is None:
+            continue
+        timestamp, jpeg_bytes, box = candidate
+        key = f"{session_id}/{action.id}-{slot}.webp"
+        try:
+            size = await write_webp(settings, key, jpeg_bytes, box)
+        except Exception:
+            logger.warning("Could not write live evidence for event %s", event_id, exc_info=True)
+            continue
+        db.merge(EvidenceImageModel(
+            id=str(uuid5(NAMESPACE_URL, key)), action_event_id=action.id, slot=slot,
+            object_key=key, frame_timestamp_ms=timestamp, size_bytes=size,
+        ))
     db.commit()

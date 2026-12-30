@@ -34,6 +34,7 @@ from app.services.ai_client import AIServiceClient
 from app.services.ai_stream import AIStreamClient
 from app.services.analysis_windows import (
     close_windows,
+    evidence_windows,
     store_action,
     store_provisional_caption,
     store_scene_summary,
@@ -188,38 +189,39 @@ async def write_evidence(
         ):
             if is_edge and not edge_image_allowed(action.action_label, job.target_actions if job else None):
                 continue
-            middle_ms = (action.start_ms + action.end_ms) // 2
-            box = None
-            index = min(last_index, (middle_ms + interval // 2) // interval)
-            if action.track_id:
-                samples = tracks.get((action.track_id, action.track_generation), [])
-                at = bisect_left(samples, middle_ms, key=lambda item: item[0])
-                candidates = [
-                    sample
-                    for sample in samples[max(0, at - 1) : at + 1]
-                    if action.start_ms <= sample[0] <= action.end_ms
-                ]
-                if candidates:
-                    timestamp, box = min(candidates, key=lambda sample: abs(sample[0] - middle_ms))
-                    index = timestamp // interval
-            if is_edge and box is None:
-                continue
-            targets[index].append((action.id, box))
+            samples = tracks.get((action.track_id, action.track_generation), [])
+            ticks = set(action.recognition_ms) if action.recognition_ms is not None else None
+            for slot, start, end in evidence_windows(action):
+                middle_ms = (start + end) // 2
+                box = None
+                index = min(last_index, (middle_ms + interval // 2) // interval)
+                if action.track_id:
+                    left = bisect_left(samples, start, key=lambda item: item[0])
+                    right = bisect_left(samples, end, key=lambda item: item[0])
+                    candidates = [sample for sample in samples[left:right]
+                                  if ticks is None or sample[0] in ticks]
+                    if candidates:
+                        timestamp, box = min(candidates, key=lambda sample: abs(sample[0] - middle_ms))
+                        index = timestamp // interval
+                if is_edge and box is None:
+                    continue
+                if start <= index * interval < end:
+                    targets[index].append((action.id, slot, box))
     if not targets:
         return
     last_target = max(targets)
     async with sampled_frames(path, interval, limit=last_target + 1) as reader:
         index = 0
         async for frame in jpeg_frames(reader):
-            for action_id, box in targets.get(index, []):
-                key = f"{session_id}/{action_id}-1.webp"
+            for action_id, slot, box in targets.get(index, []):
+                key = f"{session_id}/{action_id}-{slot}.webp"
                 size = await write_webp(settings, key, frame, box)
                 with SessionLocal.begin() as db:
                     db.merge(
                         EvidenceImageModel(
                             id=str(uuid5(NAMESPACE_URL, key)),
                             action_event_id=action_id,
-                            slot=1,
+                            slot=slot,
                             object_key=key,
                             frame_timestamp_ms=index * interval,
                             size_bytes=size,
