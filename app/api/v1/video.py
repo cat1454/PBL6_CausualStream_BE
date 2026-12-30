@@ -203,81 +203,107 @@ def get_video_job(
     return job_data(owned_job(db, job_id, owner))
 
 
+def _load_window_actions(
+    db: Session, session_id: str, windows: list[AnalysisWindowModel]
+) -> tuple[dict[str, dict], dict[int, list[str]]]:
+    actions: dict[str, dict] = {}
+    ids_by_window: dict[int, list[str]] = {window.window_index: [] for window in windows}
+    if not windows:
+        return actions, ids_by_window
+    rows = db.scalars(
+        select(ActionEventModel)
+        .where(
+            ActionEventModel.session_id == session_id,
+            ActionEventModel.start_ms < windows[-1].end_ms,
+        )
+        .order_by(ActionEventModel.start_ms, ActionEventModel.id)
+    )
+    for action in rows:
+        first = action.start_ms // WINDOW_MS
+        last = min(windows[-1].window_index, max(action.start_ms, action.end_ms - 1) // WINDOW_MS)
+        for index in range(first, last + 1):
+            if index in ids_by_window:
+                ids_by_window[index].append(action.id)
+        actions[action.id] = {
+            "id": action.id,
+            "caption": action.caption,
+            "start_ms": action.start_ms,
+            "end_ms": action.end_ms,
+            "track_id": action.track_id,
+            "action_label": action.action_label,
+            "live_action_label": action.live_action_label,
+            "action_conf": action.action_conf,
+            "images": [],
+        }
+    images = db.scalars(
+        select(EvidenceImageModel)
+        .join(ActionEventModel)
+        .where(ActionEventModel.session_id == session_id)
+        .order_by(EvidenceImageModel.frame_timestamp_ms)
+    )
+    for image in images:
+        if image.action_event_id in actions:
+            actions[image.action_event_id]["images"].append(
+                {"id": image.id, "timestamp_ms": image.frame_timestamp_ms}
+            )
+    return actions, ids_by_window
+
+
 @router.get("/sessions/{session_id}/analysis-windows")
 def get_windows(
     session_id: str,
     db: Session = Depends(get_db),
     owner: str | None = Depends(current_user),
-):
+) -> dict:
     session = owned_session(db, session_id, owner)
     job = db.scalar(select(VideoJobModel).where(VideoJobModel.session_id == session.id))
-    provisional = [] if not job or job.status == "COMPLETED" else [
-        {"id": event.id, "at_ms": event.at_ms, "caption": event.caption, "track_id": event.track_id}
-        for event in db.scalars(
-            select(ProvisionalCaptionModel)
-            .where(ProvisionalCaptionModel.session_id == session.id)
-            .order_by(ProvisionalCaptionModel.at_ms, ProvisionalCaptionModel.id)
-        )
-    ]
-    windows = db.scalars(
-        select(AnalysisWindowModel)
-        .where(
-            AnalysisWindowModel.session_id == session.id,
-        )
-        .order_by(AnalysisWindowModel.window_index)
-    ).all()
-    # Batch reads by session so a long action costs no extra queries per window.
-    actions = {}
-    items = []
-    ids_by_window = {window.window_index: [] for window in windows}
-    if windows:
-        rows = db.scalars(
-            select(ActionEventModel)
-            .where(ActionEventModel.session_id == session.id,
-                   ActionEventModel.start_ms < windows[-1].end_ms)
-            .order_by(ActionEventModel.start_ms, ActionEventModel.id)
-        )
-        for action in rows:
-            first = action.start_ms // WINDOW_MS
-            last = min(windows[-1].window_index, max(action.start_ms, action.end_ms - 1) // WINDOW_MS)
-            for index in range(first, last + 1):
-                if index in ids_by_window:
-                    ids_by_window[index].append(action.id)
-            actions[action.id] = {
-                "id": action.id,
-                "caption": action.caption,
-                "start_ms": action.start_ms,
-                "end_ms": action.end_ms,
-                "track_id": action.track_id,
-                "action_label": action.action_label,
-                "action_conf": action.action_conf,
-                "images": [],
-            }
-        images = db.scalars(
-            select(EvidenceImageModel).join(ActionEventModel)
-            .where(ActionEventModel.session_id == session.id)
-            .order_by(EvidenceImageModel.frame_timestamp_ms)
-        )
-        for image in images:
-            if image.action_event_id in actions:
-                actions[image.action_event_id]["images"].append({
-                    "id": image.id, "timestamp_ms": image.frame_timestamp_ms,
-                })
-    for window in windows:
-        ids = ids_by_window[window.window_index]
-        items.append(
+    provisional = (
+        []
+        if not job or job.status == "COMPLETED"
+        else [
             {
-                "id": window.id,
-                "start_ms": window.start_ms,
-                "end_ms": window.end_ms,
-                "status": window.status,
-                "summary_text": window.summary_text,
-                "summary_people": window.summary_people,
-                "action_ids": ids,
+                "id": event.id,
+                "at_ms": event.at_ms,
+                "caption": event.caption,
+                "track_id": event.track_id,
             }
-        )
-    return {"job": job_data(job) if job else None, "items": items, "actions": actions,
-            "provisional": provisional}
+            for event in db.scalars(
+                select(ProvisionalCaptionModel)
+                .where(ProvisionalCaptionModel.session_id == session.id)
+                .order_by(ProvisionalCaptionModel.at_ms, ProvisionalCaptionModel.id)
+            )
+        ]
+    )
+    windows = list(
+        db.scalars(
+            select(AnalysisWindowModel)
+            .where(AnalysisWindowModel.session_id == session.id)
+            .order_by(AnalysisWindowModel.window_index)
+        ).all()
+    )
+    # Batch reads by session so a long action costs no extra queries per window.
+    actions, ids_by_window = _load_window_actions(db, session.id, windows)
+    items = [
+        {
+            "id": window.id,
+            "start_ms": window.start_ms,
+            "end_ms": window.end_ms,
+            "status": window.status,
+            "summary_text": window.summary_text,
+            "summary_people": window.summary_people,
+            "review_status": window.review_status,
+            "review_text": window.review_text,
+            "review_changed": window.review_changed,
+            "action_ids": ids_by_window[window.window_index],
+        }
+        for window in windows
+    ]
+    return {
+        "job": job_data(job) if job else None,
+        "items": items,
+        "actions": actions,
+        "provisional": provisional,
+    }
 
 
 @router.get("/sessions/{session_id}/evidence/{image_id}")
