@@ -21,7 +21,7 @@ from app.models.video_analysis import (
     ProvisionalCaptionModel,
     VideoJobModel,
 )
-from app.schemas.contracts import SessionMode, SessionSource, SessionStatus
+from app.schemas.contracts import SessionMode, SessionSource, SessionStatus, ensure_utc
 from app.services.ai_client import AIServiceClient
 from app.services.analysis_windows import WINDOW_MS
 from app.services.auth import current_user
@@ -60,7 +60,9 @@ def job_data(job: VideoJobModel) -> dict:
             and job.total_bytes
             and job.total_bytes == job.uploaded_bytes
         ),
-        "file_deleted_at": job.file_deleted_at,
+        "file_deleted_at": (
+            ensure_utc(job.file_deleted_at) if job.file_deleted_at is not None else None
+        ),
     }
 
 
